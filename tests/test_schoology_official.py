@@ -622,7 +622,7 @@ class TestPcFromDay2(unittest.TestCase):
             schedule = json.load(fh)
         b = so.pc_day2_dates(schedule, "B")
         self.assertEqual((b[1], b[2]), ("2026-10-15", "2026-12-04"))   # B's fourth and fifth poster days, Mon 11/16 + Tue 11/17
-        self.assertEqual(so.pc_day2_dates(schedule, "E")[2], "2026-12-07")   # E's Unit 2 poster days, after the Fri 11/13 E free day
+        self.assertEqual(so.pc_day2_dates(schedule, "E")[2], "2026-12-09")   # E's Unit 2 poster days, after the Fri 11/13 E free day and Wed 11/25 E break day
         self.assertEqual(so.pc_day2_dates({"progressChecks": {"7": {"periods": {"B": "2027-05-01"}}}}, "B"),
                          {7: "2027-05-01"})
 
