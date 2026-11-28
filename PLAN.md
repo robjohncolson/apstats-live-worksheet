@@ -261,3 +261,5 @@
 - Do NOT edit anything under .github/workflows/ (so the `ci.yml` part of Step 5 is skipped). Do not touch scripts/weekly-dok.mjs, tools/weekly-dok-*, tools/weekly_dok.ps1, data/misconceptions*.json.
 - Period B rendered/derived schedule must stay byte-identical. No Period E item before 2026-11-25 may move.
 - One step at a time; stop after each step.
+
+- Execution note: Phase 1 (Steps 1-3) implemented and verified. Phase 2 (Steps 4-7) deferred pending DECISION NEEDED #3; a Step 4 attempt touched 12 files incl. sw.js and the browser boot path and was reverted (patch kept outside the repo).
