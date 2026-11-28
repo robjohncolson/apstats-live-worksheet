@@ -396,7 +396,8 @@ const SCHEDULE_DEFS = {
            maxVideosPerDay:3, maxVideosFrom:[2026,10,6],
            // SAT Day Wed 2026-10-21 (teacher 2026-09-22): E does not meet for a lesson; pacing shifts one meeting later.
            // Fri 2026-11-13 (teacher 2026-11-14): a free day for E, no lesson; pacing shifts one meeting later.
-           breakDays:[[2026,9,21],[2026,10,13]],
+           // Wed 2026-11-25: half day assembly & pep rally, no Period E lesson; pacing shifts one meeting later.
+           breakDays:[[2026,9,21],[2026,10,13],[2026,10,25]],
            // Section-only poster days, the same rule as B's above. Teacher 2026-11-14: the Unit 2 claim posters
            // start for Period E Mon 11/16 (11/13 was a free day) and finish Fri 11/20; 2.10 resumes Mon 11/23.
            posterDays:{2:[[2026,10,16],[2026,10,18],[2026,10,20]]} }
