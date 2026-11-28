@@ -254,3 +254,10 @@
   - Check DevTools Network tab on `?year=SY26-27&period=B` and `?year=SY26-27&period=E` (verify initial JS bytes drop by >500 KB, calendar renders cleanly, and opening Flashcards, Wallet, Study Break, and Teacher Tools still works).
   - Run `npm test` and `npm run typecheck`.
 - **Rollback:** `git checkout -- ap_stats_roadmap_square_mode.html js/wallet-print-sheets.js`.
+
+## Executor Guardrails (added by Dev before implementation)
+
+- Decisions: #1 confirmed by Robert (Wed 2026-11-25). #2 accepted (8.5 crosses Q2 to Q3; flagged in report). #3 Phase 1 + Phase 2, EXCEPT Step 7 (lazy-loading), which is deferred as too risky to ship unattended on the live student site. #4 update pinned dates in Step 2; leave exact-date assertions (no invariant conversion). #5 Railway redeploy / Schoology sync is NOT triggered by this work.
+- Do NOT edit anything under .github/workflows/ (so the `ci.yml` part of Step 5 is skipped). Do not touch scripts/weekly-dok.mjs, tools/weekly-dok-*, tools/weekly_dok.ps1, data/misconceptions*.json.
+- Period B rendered/derived schedule must stay byte-identical. No Period E item before 2026-11-25 may move.
+- One step at a time; stop after each step.
