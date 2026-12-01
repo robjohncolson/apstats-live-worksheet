@@ -860,10 +860,10 @@ function _adminCheckinFreshState() {
         open: false, started: false, playing: false, finished: false,
         pane: 0, remainingSec: _ADMIN_CHECKIN_STEP_SEC, timerId: null, prevFocus: null,
         hideNames: true,                       // always ON when the window opens
-        period: 'B', lessons: [], lessonIndex: 0,
+        period: 'B', lessons: [], lessonIndex: 0, studentId: '',
         section: '', lessonKey: '', pins: [],
         loading: false, error: null, notice: '',
-        candidates: [], responses: [], lessonChoices: [], requestId: 0,
+        students: [], candidates: [], responses: [], lessonChoices: [], requestId: 0,
     };
 }
 var _adminCheckinState = _adminCheckinFreshState();
@@ -919,10 +919,12 @@ function _adminCheckinIsLiveWorksheetUrl(url) {
     return _adminCheckinWorksheetFile(url) !== null;
 }
 // Same-origin worksheet URL that opens the existing read-only view-as mode.
-function _adminCheckinPreviewWorksheetUrl(url) {
+// Pass a studentId to view that student's saved answers; omit it for a blank preview.
+function _adminCheckinPreviewWorksheetUrl(url, studentId) {
     var file = _adminCheckinWorksheetFile(url);
     if (!file) return null;
-    return file + '?viewAsUserId=' + _ADMIN_CHECKIN_PREVIEW_ID;
+    var sid = (typeof studentId === 'string' && studentId.trim()) ? studentId.trim() : _ADMIN_CHECKIN_PREVIEW_ID;
+    return file + '?viewAsUserId=' + encodeURIComponent(sid);
 }
 
 function _adminCheckinCellTopics(cell) {
@@ -1074,6 +1076,51 @@ function _adminCheckinSectionLabel(section) {
     return section ? String(section).replace(/^Period/, 'Period ') : 'No section';
 }
 
+function _adminCheckinStudentLabel(student) {
+    return (student && (student.realName || student.username)) || 'Student';
+}
+function _adminCheckinCompareStudents(a, b) {
+    return _adminCheckinStudentLabel(a).localeCompare(_adminCheckinStudentLabel(b));
+}
+function _adminCheckinStudentsFromGrades(payload) {
+    var raw = payload && Array.isArray(payload.students) ? payload.students : [];
+    var byId = {};
+    var out = [];
+    raw.forEach(function (student) {
+        if (!student || typeof student.studentId !== 'string' || !student.studentId || byId[student.studentId]) return;
+        byId[student.studentId] = true;
+        out.push({
+            studentId: student.studentId,
+            realName: student.realName || '',
+            username: student.username || '',
+            section: student.section || '',
+        });
+    });
+    return out.sort(_adminCheckinCompareStudents);
+}
+function _adminCheckinMergeStudents(existing, incoming) {
+    var byId = {};
+    var out = [];
+    (existing || []).concat(incoming || []).forEach(function (student) {
+        if (!student || typeof student.studentId !== 'string' || !student.studentId) return;
+        if (byId[student.studentId]) return;
+        byId[student.studentId] = true;
+        out.push(student);
+    });
+    return out.sort(_adminCheckinCompareStudents);
+}
+function _adminCheckinStudentsForPeriod(students, period) {
+    var want = period === 'E' ? 'PeriodE' : 'PeriodB';
+    var matches = (students || []).filter(function (student) {
+        return !student.section || student.section === want;
+    });
+    return matches.length ? matches : (students || []).slice();
+}
+function _adminCheckinFindStudent(studentId) {
+    if (!studentId) return null;
+    return (_adminCheckinState.students || []).filter(function (student) { return student.studentId === studentId; })[0] || null;
+}
+
 // One candidate per (student, written item), read from a /class/grades payload.
 function _adminCheckinCandidatesFromGrades(payload) {
     var students = payload && Array.isArray(payload.students) ? payload.students : [];
@@ -1220,6 +1267,7 @@ async function _adminCheckinFetchResponses(prefs) {
     var query = (prefs.section && !prefs.pins.length) ? '?section=' + encodeURIComponent(prefs.section) : '';
     var grades = await _adminCheckinGet('/class/grades' + query);
     if (grades.error) return { error: grades.error };
+    var students = _adminCheckinStudentsFromGrades(grades.data);
     var candidates = _adminCheckinCandidatesFromGrades(grades.data);
     var lessonChoices = _adminCheckinLessonChoices(candidates);
     var lessonKey = lessonChoices.some(function (choice) { return choice.lessonKey === prefs.lessonKey; }) ? prefs.lessonKey : '';
@@ -1239,7 +1287,7 @@ async function _adminCheckinFetchResponses(prefs) {
             responses = responses.concat(_adminCheckinResponsesFromRows(result.data.rows, batch[index].studentId, candidateIndex));
         });
     }
-    return { candidates: candidates, responses: responses, lessonChoices: lessonChoices, lessonKey: lessonKey, failed: failed };
+    return { students: students, candidates: candidates, responses: responses, lessonChoices: lessonChoices, lessonKey: lessonKey, failed: failed };
 }
 async function _adminCheckinLoadResponses() {
     if (!_adminCheckinTeacherOk()) return;
@@ -1259,12 +1307,24 @@ async function _adminCheckinLoadResponses() {
         _adminCheckinRepaintPane(2);
         return;
     }
+    st.students = _adminCheckinMergeStudents(st.students, result.students);
     st.candidates = result.candidates;
     st.responses = result.responses;
     st.lessonChoices = result.lessonChoices;
     if (st.lessonKey !== result.lessonKey) { st.lessonKey = result.lessonKey; _adminCheckinSavePrefs(_adminCheckinCurrentPrefs()); }
     if (result.failed) st.notice = result.failed + ' student(s) could not be read this time. Try Reload.';
+    if (st.pane === 0) _adminCheckinSyncStudentSelect();
     _adminCheckinRepaintPane(2);
+}
+async function _adminCheckinLoadPeriodStudents(period) {
+    if (!_adminCheckinTeacherOk()) return;
+    var want = period === 'E' ? 'PeriodE' : 'PeriodB';
+    if (_adminCheckinState.students.some(function (student) { return student.section === want; })) return;
+    var request = _adminCheckinState.requestId;
+    var grades = await _adminCheckinGet('/class/grades?section=' + encodeURIComponent(want));
+    if (grades.error || !_adminCheckinState.open || !_adminCheckinTeacherOk() || request !== _adminCheckinState.requestId) return;
+    _adminCheckinState.students = _adminCheckinMergeStudents(_adminCheckinState.students, _adminCheckinStudentsFromGrades(grades.data));
+    if (_adminCheckinState.pane === 0) _adminCheckinSyncStudentSelect();
 }
 function _adminCheckinTogglePin(item) {
     if (!_adminCheckinTeacherOk()) return;
@@ -1511,6 +1571,48 @@ function _adminCheckinLabeled(text, control) {
 }
 
 // Pane 1
+function _adminCheckinLessonNoteText(student) {
+    if (!student) return 'This is the live follow-along as a student sees it: blanks, then reflections. It opens read-only, so nothing here can be typed, checked or saved.';
+    return 'Viewing ' + _adminCheckinStudentLabel(student) + ' (' + _adminCheckinSectionLabel(student.section) + ') — read-only saved work. Nothing here can be typed, checked or saved.';
+}
+function _adminCheckinFillStudentSelect(select) {
+    if (!select) return;
+    var st = _adminCheckinState;
+    var list = _adminCheckinStudentsForPeriod(st.students, st.period);
+    select.textContent = '';
+    var blank = _adminCheckinEl('option', 'Blank student view');
+    blank.value = '';
+    select.appendChild(blank);
+    list.forEach(function (student) {
+        var suffix = (student.section && student.section !== (st.period === 'E' ? 'PeriodE' : 'PeriodB'))
+            ? ' (' + _adminCheckinSectionLabel(student.section) + ')'
+            : '';
+        var opt = _adminCheckinEl('option', _adminCheckinStudentLabel(student) + suffix);
+        opt.value = student.studentId;
+        select.appendChild(opt);
+    });
+    var hasSelected = st.studentId && list.some(function (student) { return student.studentId === st.studentId; });
+    select.value = hasSelected ? st.studentId : '';
+}
+function _adminCheckinSyncStudentSelect() {
+    var select = _adminCheckinById('admincheckin-student-select');
+    if (select) _adminCheckinFillStudentSelect(select);
+    var note = _adminCheckinById('admincheckin-ws-note');
+    if (note) note.textContent = _adminCheckinLessonNoteText(_adminCheckinFindStudent(_adminCheckinState.studentId));
+}
+function _adminCheckinSetStudent(studentId) {
+    if (!_adminCheckinTeacherOk()) return;
+    var st = _adminCheckinState;
+    st.studentId = typeof studentId === 'string' ? studentId.trim() : '';
+    var lesson = st.lessons[st.lessonIndex];
+    var frame = _adminCheckinById('admincheckin-ws-frame');
+    if (lesson && frame) {
+        var url = _adminCheckinPreviewWorksheetUrl(lesson.worksheetUrl, st.studentId);
+        if (url) frame.src = url;
+    }
+    var note = _adminCheckinById('admincheckin-ws-note');
+    if (note) note.textContent = _adminCheckinLessonNoteText(_adminCheckinFindStudent(st.studentId));
+}
 function _adminCheckinSetPeriod(period) {
     if (!_adminCheckinTeacherOk()) return;
     var st = _adminCheckinState;
@@ -1518,12 +1620,35 @@ function _adminCheckinSetPeriod(period) {
     st.period = period;
     st.lessons = resolved.lessons;
     st.lessonIndex = Math.max(0, resolved.currentIndex);
+    var selected = _adminCheckinFindStudent(st.studentId);
+    if (selected && selected.section && selected.section !== (period === 'E' ? 'PeriodE' : 'PeriodB')) {
+        st.studentId = '';
+    }
     _adminCheckinPaintPane();
+    _adminCheckinLoadPeriodStudents(period);
 }
 function _adminCheckinSetLesson(index) {
     if (!_adminCheckinTeacherOk()) return;
     _adminCheckinState.lessonIndex = Number(index) || 0;
     _adminCheckinPaintPane();
+}
+function _adminCheckinViewStudentLesson(item) {
+    if (!_adminCheckinTeacherOk() || !item) return;
+    _adminCheckinPause();
+    var st = _adminCheckinState;
+    var period = item.section === 'PeriodE' ? 'E' : 'B';
+    var resolved = _adminCheckinResolveLessons({ period: period });
+    st.period = period;
+    st.lessons = resolved.lessons;
+    st.studentId = item.studentId || '';
+    var keys = Array.isArray(item.lessonKeys) && item.lessonKeys.length ? item.lessonKeys : [item.lessonKey];
+    var matchIndex = -1;
+    for (var i = 0; i < st.lessons.length; i++) {
+        var parts = st.lessons[i].topicKey.split('+');
+        if (keys.some(function (k) { return parts.indexOf(k) >= 0; })) { matchIndex = i; break; }
+    }
+    st.lessonIndex = matchIndex >= 0 ? matchIndex : Math.max(0, resolved.currentIndex);
+    _adminCheckinShowPane(0);
 }
 function _adminCheckinBadge(text) {
     return _adminCheckinEl('span', text, 'font-size:10px;border:1px solid #000;padding:0 5px;margin-right:4px;background:#f4f4f4');
@@ -1538,6 +1663,11 @@ function _adminCheckinPaintLesson(body) {
             return { value: String(index), label: lesson.dateStr + ' · ' + lesson.label };
         }), String(st.lessonIndex), _adminCheckinSetLesson)));
     }
+    var studentSelect = _adminCheckinEl('select', null, 'font-size:11px;max-width:220px');
+    studentSelect.id = 'admincheckin-student-select';
+    _adminCheckinFillStudentSelect(studentSelect);
+    studentSelect.addEventListener('change', function () { _adminCheckinSetStudent(studentSelect.value); });
+    controls.appendChild(_adminCheckinLabeled('Student', studentSelect));
     body.appendChild(controls);
     var lesson = st.lessons[st.lessonIndex];
     if (!lesson) {
@@ -1552,12 +1682,13 @@ function _adminCheckinPaintLesson(body) {
     if (lesson.hasQuiz) heading.appendChild(_adminCheckinBadge('Quiz'));
     if (lesson.hasBlooket) heading.appendChild(_adminCheckinBadge('Blooket'));
     body.appendChild(heading);
-    body.appendChild(_adminCheckinEl('div', 'This is the live follow-along as a student sees it: blanks, then reflections. It opens read-only, so nothing here can be typed, checked or saved.',
-        'font-size:11px;color:#444'));
+    var note = _adminCheckinEl('div', _adminCheckinLessonNoteText(_adminCheckinFindStudent(st.studentId)), 'font-size:11px;color:#444');
+    note.id = 'admincheckin-ws-note';
+    body.appendChild(note);
     var frame = _adminCheckinEl('iframe', null, 'flex:1;min-height:360px;width:100%;border:1px solid #000;background:#fff');
     frame.id = 'admincheckin-ws-frame';
     frame.title = 'Follow-along worksheet, read-only preview';
-    frame.src = lesson.previewUrl;
+    frame.src = _adminCheckinPreviewWorksheetUrl(lesson.worksheetUrl, st.studentId);
     body.appendChild(frame);
 }
 
@@ -1652,6 +1783,7 @@ function _adminCheckinResponseCard(item, aliases) {
     head.appendChild(_adminCheckinBadge(item.verdict ? 'Rated ' + item.verdict : 'Awaiting grading'));
     if (typeof item.lessonGrade === 'number') head.appendChild(_adminCheckinBadge('Lesson grade ' + (Math.round(item.lessonGrade * 10) / 10) + '%'));
     head.appendChild(_adminCheckinPinButton(item));
+    head.appendChild(_adminCheckinButton('View worksheet', function () { _adminCheckinViewStudentLesson(item); }));
     card.appendChild(head);
     card.appendChild(_adminCheckinEl('div', item.responseText, 'white-space:pre-wrap;max-height:170px;overflow:auto;border-left:3px solid #999;padding-left:8px;font-size:12px'));
     return card;

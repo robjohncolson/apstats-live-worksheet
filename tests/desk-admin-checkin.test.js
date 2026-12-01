@@ -106,7 +106,8 @@ describe('Admin check-in — read-only, private, and separate from the Monthly G
     expect(fnBodyOf(TOOLS, '_adminCheckinTeacherOk')).toContain('_deskIsTeacher');
     for (const name of ['openAdminCheckin', '_adminCheckinPlay', '_adminCheckinPause', '_adminCheckinStep', '_adminCheckinGo',
       '_adminCheckinLoadResponses', '_adminCheckinFetchResponses', '_adminCheckinTogglePin', '_adminCheckinClearPins',
-      '_adminCheckinSetPeriod', '_adminCheckinSetLesson', '_adminCheckinSetSection', '_adminCheckinSetResponseLesson']) {
+      '_adminCheckinSetPeriod', '_adminCheckinSetLesson', '_adminCheckinSetStudent', '_adminCheckinViewStudentLesson',
+      '_adminCheckinSetSection', '_adminCheckinSetResponseLesson']) {
       expect(fnBodyOf(TOOLS, name), name).toContain('_adminCheckinTeacherOk()');
     }
     expect(fnBodyOf(TOOLS, '_renderAdminCheckinUI')).toContain('_adminCheckinTeacherOk()');
@@ -451,6 +452,52 @@ describe('Admin check-in — pane 1 (what a student does, read-only)', () => {
       expect(preview(bad), String(bad)).toBeNull();
       expect(w._adminCheckinIsLiveWorksheetUrl(bad), String(bad)).toBe(false);
     }
+    expect(w._adminCheckinPreviewWorksheetUrl('u4_lesson3_live.html', 'sid-1')).toBe('u4_lesson3_live.html?viewAsUserId=sid-1');
+    expect(w._adminCheckinPreviewWorksheetUrl('u4_lesson3_live.html', 'stu a&b')).toBe('u4_lesson3_live.html?viewAsUserId=stu%20a%26b');
+    expect(w._adminCheckinPreviewWorksheetUrl('u4_lesson3_live.html', '   ')).toBe('u4_lesson3_live.html?viewAsUserId=student-preview');
+  });
+  it('populates the Student picker without reloading the iframe and lets the teacher view any student read-only', async () => {
+    const w = makeDesk();
+    w.openAdminCheckin();
+    const frame = w.document.getElementById('admincheckin-ws-frame');
+    const select = w.document.getElementById('admincheckin-student-select');
+    expect(select.value).toBe('');
+    await settle();
+    expect(w.document.getElementById('admincheckin-ws-frame')).toBe(frame);
+    const options = [...select.options].map((o) => ({ value: o.value, text: o.textContent }));
+    expect(options).toEqual([
+      { value: '', text: 'Blank student view' },
+      { value: 'sid-1', text: 'Alpha Tester' },
+      { value: 'sid-3', text: 'Gamma Tester' },
+    ]);
+    select.value = 'sid-1';
+    select.dispatchEvent(new w.Event('change'));
+    expect(frame.getAttribute('src')).toBe('u4_lesson3_live.html?viewAsUserId=sid-1');
+    expect(w.document.getElementById('admincheckin-ws-note').textContent).toContain('Alpha Tester');
+    expect(w.localStorage.getItem('apstats_teacher_admin_checkin_v1')).toBeNull();
+
+    w.closeAdminCheckin();
+    expect(w._adminCheckinState.students).toEqual([]);
+    expect(w._adminCheckinState.studentId).toBe('');
+    w.openAdminCheckin();
+    await settle();
+    expect(w.document.getElementById('admincheckin-student-select').value).toBe('');
+    expect(w.document.getElementById('admincheckin-ws-frame').getAttribute('src')).toBe('u4_lesson3_live.html?viewAsUserId=student-preview');
+  });
+  it('jumps from a Pane 3 written response straight to that student’s read-only worksheet', async () => {
+    const w = makeDesk();
+    w.openAdminCheckin();
+    await settle();
+    w._adminCheckinGo(2);
+    w._adminCheckinPlay();
+    const viewBtn = [...cards(w)[2].querySelectorAll('button')].find((b) => b.textContent === 'View worksheet');
+    expect(viewBtn).toBeTruthy();
+    viewBtn.click();
+    expect(w._adminCheckinState.playing).toBe(false);
+    expect(w._adminCheckinState.pane).toBe(0);
+    expect(w._adminCheckinState.studentId).toBe('sid-1');
+    expect(w.document.getElementById('admincheckin-student-select').value).toBe('sid-1');
+    expect(w.document.getElementById('admincheckin-ws-frame').getAttribute('src')).toBe('u4_lesson1-2_live.html?viewAsUserId=sid-1');
   });
 });
 
