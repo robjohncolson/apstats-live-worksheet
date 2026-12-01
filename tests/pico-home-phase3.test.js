@@ -47,6 +47,7 @@ const CASES = [
   { overlay: 'app-dok-overlay', open: (w) => w.openApp('dok'), title: 'DOK Ladders' },
   { overlay: 'app-teachertools-overlay', open: (w) => w.openTeacherTools(), title: 'Teacher workspace' },
   { overlay: 'app-gradecheckin-overlay', open: (w) => w.openGradeCheckin(), title: '📈 Grade Check-in' },
+  { overlay: 'app-admincheckin-overlay', open: (w) => w.openAdminCheckin(), title: '📋 Admin check-in' },
   { overlay: 'verify-qr-overlay', open: (w) => w.openVerifyQR(), title: String.fromCodePoint(128269) + ' Verify a Record' },
   { overlay: 'game-overlay', open: (w) => w.openGame(), title: 'Study Break — Square Mode' },
 ];
@@ -71,8 +72,10 @@ async function boot(flagOn) {
   harness.window.localStorage.setItem('apstats_user_role', 'teacher');
   // The app windows' iframes would load real pages; only their window chrome is under test.
   harness.window.appLaunchUrl = () => 'about:blank';
-  // Same for the teacher workspace's embedded dashboard page.
+  // Same for the teacher workspace's embedded dashboard page and Admin check-in's worksheet preview.
   harness.window._paintTeacherTools = (host) => { host.innerHTML = '<iframe title="workspace"></iframe>'; };
+  harness.window._adminCheckinPreviewWorksheetUrl = () => 'about:blank';
+  harness.window._adminCheckinLoadResponses = () => {};
   // jsdom has no Web Audio; Study Break's sound engine only needs an object to hold.
   harness.window.AudioContext = function () { return { state: 'running', resume() {}, currentTime: 0 }; };
   closeEverything(harness.window, harness.document);
@@ -111,7 +114,8 @@ function closeCase(win, c) {
     'day-grade-overlay': ['closeDayGrade'], 'grade-help-overlay': ['closeGradeHelp'],
     'bf-overlay': ['closeBlooketFlashcards'], 'calc-progress-overlay': ['closeCalcProgress'], 'student-dm-modal': ['_closeStudentDmModal'],
     'teacher-nudge-modal': ['_closeTeacherNudgeModal'], 'app-bulletin-overlay': ['destroyBulletin'], 'game-overlay': ['closeGame'],
-    'app-teachertools-overlay': ['destroyTeacherTools'], 'app-gradecheckin-overlay': ['closeGradeCheckin'] }[c.overlay];
+    'app-teachertools-overlay': ['destroyTeacherTools'], 'app-gradecheckin-overlay': ['closeGradeCheckin'],
+    'app-admincheckin-overlay': ['closeAdminCheckin'] }[c.overlay];
   if (entry) { entry.forEach((name) => win[name]()); return; }
   if (/-qr-overlay$/.test(c.overlay)) { win._escHide(c.overlay); return; }
   win.destroyApp(c.overlay.replace(/^app-/, '').replace(/-overlay$/, ''));
