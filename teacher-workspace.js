@@ -501,6 +501,7 @@
     if (window.parent !== window) {
       tools.appendChild(button('Verify receipt (scan)', function () { window.parent.postMessage({ type: 'teacher-workspace', action: 'scan' }, location.origin); }));
       tools.appendChild(button('Grade check-in', function () { window.parent.postMessage({ type: 'teacher-workspace', action: 'checkin' }, location.origin); }));
+      tools.appendChild(button('Admin check-in…', function () { window.parent.postMessage({ type: 'teacher-workspace', action: 'admin-checkin' }, location.origin); }));
     }
     var section = $('section-filter'), period = $('workspace-period');
     section.closest('.form-row').hidden = true;

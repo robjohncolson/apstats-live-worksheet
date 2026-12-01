@@ -2724,6 +2724,23 @@ try{var _ph=/[?&]home=(park|classic)(?:&|$)/.exec(location.search),_ps=null;try{
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 if(document.documentElement.classList.contains('pico-home')&&!window.PicoHome)document.documentElement.classList.remove('pico-home');
 
 
@@ -6207,7 +6224,7 @@ function _refreshRosterSession() {
 }
 try { _refreshRosterSession(); } catch (_) {}
 uClock();setInterval(uClock,15e3);
-var APP_BUILD = '2026-11-26-8tgt';   // scripts/bump-build.mjs replaces this stamp
+var APP_BUILD = '2026-12-01-zbx3';   // scripts/bump-build.mjs replaces this stamp
 try { if (typeof _fcLoadFlags === 'function') _fcLoadFlags(); } catch (_) {}
 // Screen-size aware calendar: re-render when the viewport crosses the short/tall
 // threshold (rCal re-reads innerHeight for its week cap). Debounced; no-op if rCal is absent.

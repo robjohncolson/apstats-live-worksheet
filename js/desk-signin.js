@@ -748,6 +748,8 @@ function updateUserRoleUI() {
   // Render (teacher) or clear (student/view-as/preview) the Grade Check-in reminder.
   // Self-gated on _deskIsTeacher(), so calling it unconditionally is safe.
   try { if (typeof _renderGradeCheckinUI === 'function') _renderGradeCheckinUI(); } catch (_) {}
+  // Admin check-in menu item + open window follow the role the same way (self-gated).
+  try { if (typeof _renderAdminCheckinUI === 'function') _renderAdminCheckinUI(); } catch (_) {}
   // Staff bulletin items appear/disappear with the role (sign-out, view-as, preview).
   try { if (typeof _renderBulletin === 'function') _renderBulletin(); } catch (_) {}
   // Teacher Inbox desktop icon follows the role too (self-gated on _deskIsTeacher()).

@@ -87,6 +87,7 @@ window.addEventListener('message', function (event) {
     if (!_deskIsTeacher()) return;
     if (event.data.action === 'scan') { destroyTeacherTools(); openVerifyQR(); }
     if (event.data.action === 'checkin') { destroyTeacherTools(); openGradeCheckin(); }
+    if (event.data.action === 'admin-checkin') { destroyTeacherTools(); openAdminCheckin(); }
 });
 
 // ═══ School bulletin (data/bulletin.json) ═══════════════════════════════════════
@@ -826,4 +827,879 @@ try {
     window.addEventListener('storage', _teacherInboxOnStorage);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) _teacherInboxTick(); });
     setInterval(_teacherInboxTick, TEACHER_INBOX_POLL_MS);
+} catch (_) {}
+
+// ── Admin check-in ──────────────────────────────────────────────────────────
+// A teacher-only 3-pane walkthrough for a short admin meeting. It is NOT the Monthly
+// Grade Check-in above: it shares none of that feature's functions, copy, DOM or storage.
+//   Pane 1  What a student does: the current live follow-along, opened through the existing
+//           read-only view-as path (the worksheet disables its inputs and neuters every write).
+//   Pane 2  How work becomes a grade: a short plain-English chain. Every number in it is one
+//           the Desk already shows students (grade-help-overlay, start-here.html).
+//   Pane 3  What students wrote: real written responses, loaded at runtime with GET only
+//           through the signed-in teacher's session. No student name, id, answer or grade
+//           lives in this file or anywhere else in the repo.
+// Every entry point self-gates on _deskIsTeacher(), which is false for students, signed-out
+// visitors, view-as and Preview-as-student. It never auto-opens, never asks for notification
+// permission, and never writes a grade, a ledger row, Schoology or a student answer.
+var _ADMIN_CHECKIN_KEY = 'apstats_teacher_admin_checkin_v1';
+var _ADMIN_CHECKIN_STEP_SEC = 18;            // seconds per pane while Play is running
+var _ADMIN_CHECKIN_LAST_PANE = 2;
+var _ADMIN_CHECKIN_MAX_PINS = 3;
+var _ADMIN_CHECKIN_MAX_SHOWN = 3;
+var _ADMIN_CHECKIN_MAX_FETCH_STUDENTS = 9;
+var _ADMIN_CHECKIN_FETCH_BATCH = 4;
+var _ADMIN_CHECKIN_MIN_RESPONSE_CHARS = 20;  // shorter is not "reasoning" (the server's own bar for a real answer)
+var _ADMIN_CHECKIN_PREVIEW_ID = 'student-preview';   // not a real student: view-as then loads nobody's answers
+var _ADMIN_CHECKIN_SECTIONS = ['', 'PeriodB', 'PeriodE'];
+var _ADMIN_CHECKIN_PANE_TITLES = ['1 · What a student does', '2 · How work becomes a grade', '3 · What students wrote'];
+var _ADMIN_CHECKIN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function _adminCheckinFreshState() {
+    return {
+        open: false, started: false, playing: false, finished: false,
+        pane: 0, remainingSec: _ADMIN_CHECKIN_STEP_SEC, timerId: null, prevFocus: null,
+        hideNames: true,                       // always ON when the window opens
+        period: 'B', lessons: [], lessonIndex: 0,
+        section: '', lessonKey: '', pins: [],
+        loading: false, error: null, notice: '',
+        candidates: [], responses: [], lessonChoices: [], requestId: 0,
+    };
+}
+var _adminCheckinState = _adminCheckinFreshState();
+
+function _adminCheckinTeacherOk() {
+    return typeof _deskIsTeacher === 'function' && _deskIsTeacher();
+}
+function _adminCheckinById(id) {
+    return document.getElementById(id);
+}
+function _adminCheckinEl(tag, text, css) {
+    var node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (css) node.style.cssText = css;
+    return node;
+}
+function _adminCheckinButton(label, onClick) {
+    var button = _adminCheckinEl('button', label, 'font-size:11px;padding:3px 10px');
+    button.type = 'button';
+    button.className = 's7btn';
+    button.addEventListener('click', onClick);
+    return button;
+}
+
+// ── Pane 1 helpers: which lesson, and a read-only worksheet URL ─────────────
+
+// "Today" at local midnight, from the Desk's own calendar clock when it exists.
+function _adminCheckinToday() {
+    if (typeof tdy === 'function') return tdy();
+    var now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+// A topic key ("4.1" or "4.1+4.2") as the CED label students read. Never the old storage id.
+function _adminCheckinTopicLabel(topicKey) {
+    var key = String(topicKey == null ? '' : topicKey).trim();
+    if (!key || typeof cedLabel !== 'function') return 'Lesson';
+    return key.split('+').map(function (part) {
+        var label = cedLabel(part.trim());
+        return label && label.text ? label.text : 'Lesson';
+    }).join(' + ');
+}
+
+// The live follow-along file name ("u4_lesson1-2_live.html") of a worksheet URL, else null.
+// Only that file name is ever used, so the iframe stays on this origin.
+function _adminCheckinWorksheetFile(url) {
+    var text = String(url == null ? '' : url).trim();
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text) && !/^https?:/i.test(text)) return null;
+    var file = text.split('#')[0].split('?')[0].split('/').pop();
+    return /^u\d+_lesson[\w.-]*_live\.html$/i.test(file) ? file : null;
+}
+function _adminCheckinIsLiveWorksheetUrl(url) {
+    return _adminCheckinWorksheetFile(url) !== null;
+}
+// Same-origin worksheet URL that opens the existing read-only view-as mode.
+function _adminCheckinPreviewWorksheetUrl(url) {
+    var file = _adminCheckinWorksheetFile(url);
+    if (!file) return null;
+    return file + '?viewAsUserId=' + _ADMIN_CHECKIN_PREVIEW_ID;
+}
+
+function _adminCheckinCellTopics(cell) {
+    if (typeof groupTopics === 'function') return groupTopics(cell);
+    return cell && cell.t ? [cell.t] : [];
+}
+function _adminCheckinLessonFromCell(cell, row, registryEntry, resources) {
+    if (!cell || typeof cell !== 'object' || cell.kind) return null;
+    var topics = _adminCheckinCellTopics(cell);
+    var worksheetUrl = null, hasQuiz = false, hasBlooket = false, hasVideo = false;
+    topics.forEach(function (topic) {
+        var entry = registryEntry(topic);
+        var urls = entry && entry.urls ? entry.urls : {};
+        if (!worksheetUrl && _adminCheckinIsLiveWorksheetUrl(urls.worksheet)) worksheetUrl = urls.worksheet;
+        if (urls.quiz) hasQuiz = true;
+        if (urls.blooket) hasBlooket = true;
+        var resource = resources[String(topic).replace('.', '-')];
+        if (resource && Array.isArray(resource.videos) && resource.videos.length) hasVideo = true;
+    });
+    if (!worksheetUrl) return null;
+    return {
+        topicKey: topics.join('+'),
+        label: _adminCheckinTopicLabel(topics.join('+')),
+        dateStr: _ADMIN_CHECKIN_MONTHS[row[1]] + ' ' + row[2],
+        dateKey: row[0] * 10000 + row[1] * 100 + row[2],
+        worksheetUrl: worksheetUrl,
+        previewUrl: _adminCheckinPreviewWorksheetUrl(worksheetUrl),
+        hasVideo: hasVideo, hasQuiz: hasQuiz, hasBlooket: hasBlooket,
+    };
+}
+// Today's lesson, else the latest one before today, else the next one coming up.
+function _adminCheckinPickCurrent(lessons, today) {
+    if (!lessons.length) return -1;
+    var todayKey = today.getFullYear() * 10000 + today.getMonth() * 100 + today.getDate();
+    var latestPast = -1;
+    for (var i = 0; i < lessons.length; i++) {
+        if (lessons[i].dateKey === todayKey) return i;
+        if (lessons[i].dateKey < todayKey) latestPast = i;
+    }
+    return latestPast >= 0 ? latestPast : 0;
+}
+// opts (all optional, default to the Desk's globals): { S, period, today, registryEntry, resources }
+function _adminCheckinResolveLessons(opts) {
+    opts = opts || {};
+    var rows = opts.S || (typeof S !== 'undefined' ? S : null);
+    var period = opts.period || (typeof cP !== 'undefined' ? cP : 'B');
+    var registryEntry = opts.registryEntry || (typeof getRegistryEntry === 'function' ? getRegistryEntry : null);
+    var resources = opts.resources || (typeof RESOURCES !== 'undefined' ? RESOURCES : {});
+    var today = opts.today || _adminCheckinToday();
+    if (!Array.isArray(rows) || !registryEntry) return { lessons: [], currentIndex: -1 };
+    var lessons = [];
+    rows.forEach(function (row) {
+        var cell = period === 'E' ? row[4] : row[3];
+        var lesson = _adminCheckinLessonFromCell(cell, row, registryEntry, resources);
+        if (lesson) lessons.push(lesson);
+    });
+    return { lessons: lessons, currentIndex: _adminCheckinPickCurrent(lessons, today) };
+}
+
+// ── Pane 2: the grade chain, in the Desk's own public words ─────────────────
+
+// Each row reads: student does → recorded as → counts toward. Numbers match what students
+// are already told in the Desk's "How your grade works" window (and start-here.html), and
+// the live grade config (tests/desk-admin-checkin.test.js pins them to roster-server/grade-config.js).
+function _adminCheckinGradeChain() {
+    return {
+        feeders: [
+            { does: 'Fills in the follow-along blanks', recorded: 'Each blank is checked against the key and saved', counts: 'Worksheet score, 30% of Work' },
+            { does: 'Writes a reflection and an exit ticket', recorded: 'AI rates each one E, P or I; a re-grade can only raise it', counts: 'Worksheet score. An exit ticket adds +5 / +3 / +1, and a lesson tops out at 105%' },
+            { does: 'Takes the lesson quiz', recorded: 'Scored against the answer key; a correct retry earns half credit', counts: 'Quizzes, 30% of Work' },
+            { does: 'Plays the Blooket or the timed flashcard deck', recorded: 'The deck or game percentage is saved as the score, point for point', counts: 'Blookets, 10% of Work' },
+            { does: 'Works on the unit poster', recorded: 'The teacher scores it 90 to 115', counts: 'Poster, 30% of Work' },
+        ],
+        steps: [
+            { head: 'Work track', body: 'The four scores above, blended by those weights. A track with nothing recorded yet is left out, and Work tops out at 100%.' },
+            { head: 'Missing work', body: 'A missing worksheet or Blooket becomes a 0 on the 13th day after its class day. Finishing it later removes the 0, and a late finish can only raise a grade.' },
+            { head: 'Quarter grade', body: 'Starts as Work. Once Work is at least 40%, the Progress Check score replaces it if that is higher. Bonuses only add: +1 for each worksheet finished by its class day (up to +5 a quarter) and banked DOK sheets. Quarters top out at 100%.' },
+            { head: 'Schoology', body: 'Every night the grade is written to Schoology as the official grade, and the Desk shows it marked official. "Today\'s estimate" moves as students work, so it runs a step ahead until the next sync. A score typed into Schoology by hand is never lowered.' },
+        ],
+        practice: 'Practice never counts: the Review deck, the TI-84 Trainer, Study Break, candy and keys.',
+    };
+}
+
+// ── Pane 3 helpers: saved choices, then real responses ──────────────────────
+
+function _adminCheckinCleanPins(raw) {
+    var pins = [];
+    if (!Array.isArray(raw)) return pins;
+    raw.forEach(function (pin) {
+        if (pins.length >= _ADMIN_CHECKIN_MAX_PINS) return;
+        if (!pin || typeof pin !== 'object') return;
+        if (typeof pin.studentId !== 'string' || !pin.studentId) return;
+        if (typeof pin.itemId !== 'string' || !pin.itemId) return;
+        pins.push({ studentId: pin.studentId, itemId: pin.itemId, lessonKey: typeof pin.lessonKey === 'string' ? pin.lessonKey : '' });
+    });
+    return pins;
+}
+// Only what the teacher chose: a section, a lesson, and up to three opaque pins.
+// No name, answer or grade is ever stored. Anything else in storage is dropped.
+function _adminCheckinCleanPrefs(raw) {
+    var source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    return {
+        v: 1,
+        section: _ADMIN_CHECKIN_SECTIONS.indexOf(source.section) >= 0 ? source.section : '',
+        lessonKey: typeof source.lessonKey === 'string' ? source.lessonKey : '',
+        pins: _adminCheckinCleanPins(source.pins),
+    };
+}
+function _adminCheckinLoadPrefs() {
+    var text = null;
+    try { text = localStorage.getItem(_ADMIN_CHECKIN_KEY); } catch (_) { return _adminCheckinCleanPrefs(null); }
+    if (!text) return _adminCheckinCleanPrefs(null);
+    try { return _adminCheckinCleanPrefs(JSON.parse(text)); } catch (_) { return _adminCheckinCleanPrefs(null); }
+}
+function _adminCheckinSavePrefs(prefs) {
+    try {
+        localStorage.setItem(_ADMIN_CHECKIN_KEY, JSON.stringify(_adminCheckinCleanPrefs(prefs)));
+        return true;
+    } catch (_) { return false; }
+}
+function _adminCheckinCurrentPrefs() {
+    var st = _adminCheckinState;
+    return { v: 1, section: st.section, lessonKey: st.lessonKey, pins: st.pins };
+}
+
+// The stored E/P/I (1 / 0.5 / 0 in the ledger). A response with no stored score is not graded yet.
+function _adminCheckinScoreToVerdict(score) {
+    if (score === null || score === undefined || score === '') return null;
+    var number = Number(score);
+    if (!Number.isFinite(number)) return null;
+    if (number >= 0.75) return 'E';
+    if (number >= 0.25) return 'P';
+    return 'I';
+}
+function _adminCheckinPromptLabel(itemId) {
+    var text = String(itemId || '');
+    var reflect = /-reflect(\d+)$/.exec(text);
+    if (reflect) return 'Reflection ' + reflect[1];
+    if (/-exitTicket$/.test(text)) return 'Exit ticket';
+    var frq = /-frq(\d*)$/.exec(text);
+    if (frq) return frq[1] ? 'FRQ ' + frq[1] : 'FRQ';
+    return 'Written response';
+}
+// "WS-U4L1-2-reflect1" -> "WS-U4L1-2-": the ledger prefix that covers one worksheet's items.
+function _adminCheckinItemPrefix(itemId) {
+    return String(itemId || '').replace(/-[^-]+$/, '-');
+}
+function _adminCheckinSectionLabel(section) {
+    return section ? String(section).replace(/^Period/, 'Period ') : 'No section';
+}
+
+// One candidate per (student, written item), read from a /class/grades payload.
+function _adminCheckinCandidatesFromGrades(payload) {
+    var students = payload && Array.isArray(payload.students) ? payload.students : [];
+    var byKey = {};
+    var candidates = [];
+    students.forEach(function (student) {
+        if (!student || typeof student.studentId !== 'string') return;
+        var lessons = Array.isArray(student.lessons) ? student.lessons : [];
+        lessons.forEach(function (lesson) {
+            var items = lesson && lesson.items && Array.isArray(lesson.items.frq) ? lesson.items.frq : [];
+            items.forEach(function (item) {
+                if (!item || typeof item.itemId !== 'string') return;
+                var key = student.studentId + '|' + item.itemId;
+                if (byKey[key]) {
+                    byKey[key].lessonKeys.push(lesson.lessonKey);   // a combined worksheet repeats under each topic
+                    return;
+                }
+                var grade = typeof lesson.lessonGradeNoQuiz === 'number' ? lesson.lessonGradeNoQuiz : lesson.lessonGrade;
+                byKey[key] = {
+                    studentId: student.studentId, realName: student.realName || '', username: student.username || '',
+                    section: student.section || '', itemId: item.itemId, prefix: _adminCheckinItemPrefix(item.itemId),
+                    lessonKeys: [lesson.lessonKey], lessonGrade: typeof grade === 'number' ? grade : null, ts: item.ts || '',
+                };
+                candidates.push(byKey[key]);
+            });
+        });
+    });
+    return candidates;
+}
+function _adminCheckinNewestFirst(a, b) {
+    var left = String(a.ts || a.recordedAt || '');
+    var right = String(b.ts || b.recordedAt || '');
+    if (left === right) return 0;
+    return left < right ? 1 : -1;
+}
+function _adminCheckinMatchesFilter(item, prefs) {
+    if (prefs.section && item.section !== prefs.section) return false;
+    if (prefs.lessonKey && item.lessonKeys.indexOf(prefs.lessonKey) < 0) return false;
+    return true;
+}
+// The lessons that have written work, newest first: one per worksheet.
+function _adminCheckinLessonChoices(candidates) {
+    var byPrefix = {};
+    candidates.forEach(function (item) {
+        var held = byPrefix[item.prefix];
+        if (held && String(held.ts) >= String(item.ts)) return;
+        byPrefix[item.prefix] = { lessonKey: item.lessonKeys[0], label: _adminCheckinTopicLabel(item.lessonKeys[0]), ts: item.ts };
+    });
+    return Object.keys(byPrefix).map(function (prefix) { return byPrefix[prefix]; }).sort(_adminCheckinNewestFirst);
+}
+// Whose ledger to read: every pinned student, then the most recent students matching the filter.
+function _adminCheckinFetchTargets(candidates, prefs) {
+    var targets = [];
+    var seen = {};
+    function add(studentId, prefix) {
+        var key = studentId + '|' + prefix;
+        if (seen[key]) return;
+        seen[key] = true;
+        targets.push({ studentId: studentId, prefix: prefix });
+    }
+    prefs.pins.forEach(function (pin) { add(pin.studentId, _adminCheckinItemPrefix(pin.itemId)); });
+    var students = {};
+    var studentCount = 0;
+    candidates.filter(function (item) { return _adminCheckinMatchesFilter(item, prefs); })
+        .sort(_adminCheckinNewestFirst)
+        .forEach(function (item) {
+            if (students[item.studentId] || studentCount >= _ADMIN_CHECKIN_MAX_FETCH_STUDENTS) return;
+            students[item.studentId] = true;
+            studentCount += 1;
+            add(item.studentId, item.prefix);
+        });
+    return targets;
+}
+function _adminCheckinNewerRow(held, row) {
+    if (!held) return true;
+    var heldAttempt = Number(held.attempt) || 0;
+    var rowAttempt = Number(row.attempt) || 0;
+    if (rowAttempt !== heldAttempt) return rowAttempt > heldAttempt;
+    return String(row.recorded_at || '') > String(held.recorded_at || '');
+}
+// Ledger rows (GET /ledger/student/:id) -> real written responses with their stored verdict.
+function _adminCheckinResponsesFromRows(rows, studentId, candidateIndex) {
+    var latest = {};
+    (Array.isArray(rows) ? rows : []).forEach(function (row) {
+        if (!row || row.source !== 'frq' || typeof row.item_id !== 'string') return;
+        if (_adminCheckinNewerRow(latest[row.item_id], row)) latest[row.item_id] = row;
+    });
+    var responses = [];
+    Object.keys(latest).forEach(function (itemId) {
+        var row = latest[itemId];
+        var meta = candidateIndex[studentId + '|' + itemId];
+        var text = typeof row.response === 'string' ? row.response.trim() : '';
+        if (!meta || text.length < _ADMIN_CHECKIN_MIN_RESPONSE_CHARS) return;
+        responses.push({
+            studentId: studentId, itemId: itemId, realName: meta.realName, username: meta.username, section: meta.section,
+            lessonKeys: meta.lessonKeys, lessonKey: meta.lessonKeys[0], lessonLabel: _adminCheckinTopicLabel(meta.lessonKeys[0]),
+            promptLabel: _adminCheckinPromptLabel(itemId), lessonGrade: meta.lessonGrade,
+            recordedAt: row.recorded_at || meta.ts || '', verdict: _adminCheckinScoreToVerdict(row.score), responseText: text,
+        });
+    });
+    return responses;
+}
+// Pinned responses win and are the ONLY ones shown (no random fill). With no pins: the newest
+// responses matching the section / lesson choice, one per student first.
+function _adminCheckinSelectResponses(responses, prefs) {
+    if (prefs.pins.length) {
+        return prefs.pins.map(function (pin) {
+            return responses.filter(function (item) { return item.studentId === pin.studentId && item.itemId === pin.itemId; })[0];
+        }).filter(Boolean);
+    }
+    var matching = responses.filter(function (item) { return _adminCheckinMatchesFilter(item, prefs); }).sort(_adminCheckinNewestFirst);
+    var picked = [];
+    var students = {};
+    matching.forEach(function (item) {
+        if (picked.length >= _ADMIN_CHECKIN_MAX_SHOWN || students[item.studentId]) return;
+        students[item.studentId] = true;
+        picked.push(item);
+    });
+    matching.forEach(function (item) {
+        if (picked.length >= _ADMIN_CHECKIN_MAX_SHOWN || picked.indexOf(item) >= 0) return;
+        picked.push(item);
+    });
+    return picked;
+}
+function _adminCheckinIsPinned(item) {
+    return _adminCheckinState.pins.some(function (pin) { return pin.studentId === item.studentId && pin.itemId === item.itemId; });
+}
+
+// GET only, with the signed-in teacher's own token. Returns { data } or { error }.
+async function _adminCheckinGet(path) {
+    var cfg = (typeof _reviewCfg === 'function') ? _reviewCfg() : { token: null, base: null };
+    if (!cfg.token || !cfg.base) return { error: 'signin' };
+    try {
+        var res = await fetch(cfg.base + path, { method: 'GET', headers: { Authorization: 'Bearer ' + cfg.token } });
+        if (res.status === 401 || res.status === 403) return { error: 'signin' };
+        if (res.status !== 200) return { error: 'http' + res.status };
+        return { data: await res.json() };
+    } catch (_) { return { error: 'network' }; }
+}
+// Existing teacher routes only: GET /class/grades (who has written work) and
+// GET /ledger/student/:id?prefix= (their saved text and stored E/P/I).
+async function _adminCheckinFetchResponses(prefs) {
+    if (!_adminCheckinTeacherOk()) return { error: 'signin' };
+    var query = (prefs.section && !prefs.pins.length) ? '?section=' + encodeURIComponent(prefs.section) : '';
+    var grades = await _adminCheckinGet('/class/grades' + query);
+    if (grades.error) return { error: grades.error };
+    var candidates = _adminCheckinCandidatesFromGrades(grades.data);
+    var lessonChoices = _adminCheckinLessonChoices(candidates);
+    var lessonKey = lessonChoices.some(function (choice) { return choice.lessonKey === prefs.lessonKey; }) ? prefs.lessonKey : '';
+    var effective = { v: 1, section: prefs.section, lessonKey: lessonKey, pins: prefs.pins };
+    var targets = _adminCheckinFetchTargets(candidates, effective);
+    var candidateIndex = {};
+    candidates.forEach(function (item) { candidateIndex[item.studentId + '|' + item.itemId] = item; });
+    var responses = [];
+    var failed = 0;
+    for (var start = 0; start < targets.length; start += _ADMIN_CHECKIN_FETCH_BATCH) {
+        var batch = targets.slice(start, start + _ADMIN_CHECKIN_FETCH_BATCH);
+        var results = await Promise.all(batch.map(function (target) {
+            return _adminCheckinGet('/ledger/student/' + encodeURIComponent(target.studentId) + '?prefix=' + encodeURIComponent(target.prefix));
+        }));
+        results.forEach(function (result, index) {
+            if (result.error || !result.data) { failed += 1; return; }
+            responses = responses.concat(_adminCheckinResponsesFromRows(result.data.rows, batch[index].studentId, candidateIndex));
+        });
+    }
+    return { candidates: candidates, responses: responses, lessonChoices: lessonChoices, lessonKey: lessonKey, failed: failed };
+}
+async function _adminCheckinLoadResponses() {
+    if (!_adminCheckinTeacherOk()) return;
+    var st = _adminCheckinState;
+    var request = ++st.requestId;
+    st.loading = true;
+    st.error = null;
+    st.notice = '';
+    _adminCheckinRepaintPane(2);
+    var result = await _adminCheckinFetchResponses(_adminCheckinCurrentPrefs());
+    // A newer load, a closed window, or a dropped role means these results are stale: discard them.
+    if (request !== _adminCheckinState.requestId || !_adminCheckinState.open || !_adminCheckinTeacherOk()) return;
+    st = _adminCheckinState;
+    st.loading = false;
+    if (result.error) {
+        st.error = result.error;
+        _adminCheckinRepaintPane(2);
+        return;
+    }
+    st.candidates = result.candidates;
+    st.responses = result.responses;
+    st.lessonChoices = result.lessonChoices;
+    if (st.lessonKey !== result.lessonKey) { st.lessonKey = result.lessonKey; _adminCheckinSavePrefs(_adminCheckinCurrentPrefs()); }
+    if (result.failed) st.notice = result.failed + ' student(s) could not be read this time. Try Reload.';
+    _adminCheckinRepaintPane(2);
+}
+function _adminCheckinTogglePin(item) {
+    if (!_adminCheckinTeacherOk()) return;
+    var st = _adminCheckinState;
+    st.notice = '';
+    if (_adminCheckinIsPinned(item)) {
+        st.pins = st.pins.filter(function (pin) { return !(pin.studentId === item.studentId && pin.itemId === item.itemId); });
+    } else if (st.pins.length >= _ADMIN_CHECKIN_MAX_PINS) {
+        st.notice = 'Three responses are pinned. Unpin one first.';
+    } else {
+        st.pins = st.pins.concat([{ studentId: item.studentId, itemId: item.itemId, lessonKey: item.lessonKey }]);
+    }
+    _adminCheckinSavePrefs(_adminCheckinCurrentPrefs());
+    _adminCheckinRepaintPane(2);
+}
+function _adminCheckinClearPins() {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinState.pins = [];
+    _adminCheckinState.notice = '';
+    _adminCheckinSavePrefs(_adminCheckinCurrentPrefs());
+    _adminCheckinLoadResponses();
+}
+
+// ── Auto-run: Play walks pane 1 → 2 → 3 on a timer ──────────────────────────
+
+function _adminCheckinClearTimer() {
+    var st = _adminCheckinState;
+    if (st.timerId == null) return;
+    clearInterval(st.timerId);
+    st.timerId = null;
+}
+function _adminCheckinShowPane(index) {
+    var st = _adminCheckinState;
+    st.pane = Math.max(0, Math.min(_ADMIN_CHECKIN_LAST_PANE, index));
+    st.remainingSec = _ADMIN_CHECKIN_STEP_SEC;
+    st.finished = false;
+    _adminCheckinPaintPane();
+    _adminCheckinPaintStatus();
+}
+function _adminCheckinGo(index) {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinShowPane(index);
+}
+function _adminCheckinStep(delta) {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinShowPane(_adminCheckinState.pane + delta);
+}
+function _adminCheckinPlay() {
+    if (!_adminCheckinTeacherOk()) return;
+    var st = _adminCheckinState;
+    if (st.finished) _adminCheckinShowPane(0);
+    if (st.remainingSec <= 0) st.remainingSec = _ADMIN_CHECKIN_STEP_SEC;
+    st.started = true;
+    st.playing = true;
+    _adminCheckinClearTimer();
+    st.timerId = setInterval(_adminCheckinTick, 1000);
+    _adminCheckinPaintStatus();
+}
+function _adminCheckinPause() {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinState.playing = false;
+    _adminCheckinClearTimer();
+    _adminCheckinPaintStatus();
+}
+function _adminCheckinTogglePlay() {
+    if (_adminCheckinState.playing) _adminCheckinPause();
+    else _adminCheckinPlay();
+}
+// One second. Only the clock text changes, so pane 1's worksheet is not reloaded each tick.
+function _adminCheckinTick() {
+    if (!_adminCheckinTeacherOk()) { closeAdminCheckin(); return; }
+    var st = _adminCheckinState;
+    if (!st.playing) return;
+    st.remainingSec -= 1;
+    if (st.remainingSec > 0) { _adminCheckinPaintStatus(); return; }
+    if (st.pane < _ADMIN_CHECKIN_LAST_PANE) { _adminCheckinShowPane(st.pane + 1); return; }
+    st.playing = false;
+    st.finished = true;
+    st.remainingSec = 0;
+    _adminCheckinClearTimer();
+    _adminCheckinPaintStatus();
+}
+
+// ── Window: open, close, role gate ──────────────────────────────────────────
+
+function _adminCheckinOnKey(event) {
+    if (!_adminCheckinState.open) return;
+    if (event.key === 'Escape') { event.preventDefault(); closeAdminCheckin(); return; }
+    var tag = event.target && event.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (event.key === 'ArrowRight') _adminCheckinStep(1);
+    if (event.key === 'ArrowLeft') _adminCheckinStep(-1);
+}
+function openAdminCheckin() {
+    if (!_adminCheckinTeacherOk()) return;
+    var overlay = _adminCheckinById('app-admincheckin-overlay');
+    var host = _adminCheckinById('admincheckin-content');
+    if (!overlay || !host) return;
+    if (_adminCheckinState.open) closeAdminCheckin();
+    var prefs = _adminCheckinLoadPrefs();
+    var previous = _adminCheckinState;
+    var st = _adminCheckinFreshState();
+    st.requestId = previous.requestId + 1;
+    st.open = true;
+    st.prevFocus = document.activeElement;
+    st.section = prefs.section;
+    st.lessonKey = prefs.lessonKey;
+    st.pins = prefs.pins;
+    st.period = (typeof cP !== 'undefined' && cP === 'E') ? 'E' : 'B';
+    var resolved = _adminCheckinResolveLessons({ period: st.period });
+    st.lessons = resolved.lessons;
+    st.lessonIndex = Math.max(0, resolved.currentIndex);
+    _adminCheckinState = st;
+    document.addEventListener('keydown', _adminCheckinOnKey);
+    _adminCheckinPaintFrame(host);
+    _adminCheckinPaintPane();
+    _adminCheckinPaintStatus();
+    var win = overlay.querySelector('.app-window');
+    if (win) { win.style.left = '50%'; win.style.top = '50%'; win.style.transform = 'translate(-50%, -50%)'; win.classList.remove('maximized'); }
+    overlay.style.display = 'block';
+    var play = _adminCheckinById('admincheckin-play');
+    if (play) play.focus();
+    _adminCheckinLoadResponses();   // warm pane 3 so it is ready when Play reaches it
+}
+// Closing stops the clock, unloads the worksheet, and drops every response held in memory.
+function closeAdminCheckin() {
+    var st = _adminCheckinState;
+    _adminCheckinClearTimer();
+    document.removeEventListener('keydown', _adminCheckinOnKey);
+    var host = _adminCheckinById('admincheckin-content');
+    if (host) {
+        Array.prototype.forEach.call(host.querySelectorAll('iframe'), function (frame) { frame.src = 'about:blank'; });
+        host.textContent = '';
+    }
+    var overlay = _adminCheckinById('app-admincheckin-overlay');
+    if (overlay) overlay.style.display = 'none';
+    var focusBack = st.prevFocus;
+    _adminCheckinState = _adminCheckinFreshState();
+    _adminCheckinState.requestId = st.requestId + 1;   // any load still in flight is now stale
+    if (focusBack && focusBack.isConnected && typeof focusBack.focus === 'function') focusBack.focus();
+}
+// Show the menu item for a teacher; hide it (and close the window) for everyone else.
+function _renderAdminCheckinUI() {
+    var item = _adminCheckinById('menu-admincheckin-item');
+    if (_adminCheckinTeacherOk()) {
+        if (item) item.style.display = '';
+        return;
+    }
+    if (item) item.style.display = 'none';
+    if (_adminCheckinState.open) closeAdminCheckin();
+}
+
+// ── Painting (every student-derived string goes through textContent) ────────
+
+function _adminCheckinPaintFrame(host) {
+    host.textContent = '';
+    var wrap = _adminCheckinEl('div', null, 'display:flex;flex-direction:column;height:100%;font-size:12px;line-height:1.5');
+    wrap.className = 'geneva';
+    var bar = _adminCheckinEl('div', null, 'display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-bottom:8px;border-bottom:1px solid #000');
+    var play = _adminCheckinButton('▶ Play', _adminCheckinTogglePlay);
+    play.id = 'admincheckin-play';
+    bar.appendChild(_adminCheckinButton('◀ Back', function () { _adminCheckinStep(-1); }));
+    bar.appendChild(play);
+    bar.appendChild(_adminCheckinButton('Next ▶', function () { _adminCheckinStep(1); }));
+    for (var index = 0; index <= _ADMIN_CHECKIN_LAST_PANE; index++) bar.appendChild(_adminCheckinDot(index));
+    var status = _adminCheckinEl('span', '', 'font-size:11px;color:#444');
+    status.id = 'admincheckin-status';
+    status.setAttribute('role', 'status');
+    bar.appendChild(status);
+    wrap.appendChild(bar);
+    var title = _adminCheckinEl('div', '', 'font-size:14px;margin:8px 0 6px');
+    title.className = 'chicago';
+    title.id = 'admincheckin-title';
+    wrap.appendChild(title);
+    var body = _adminCheckinEl('div', null, 'flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px');
+    body.id = 'admincheckin-body';
+    wrap.appendChild(body);
+    wrap.appendChild(_adminCheckinEl('div', 'Read-only: this window only reads. It never changes a grade, a ledger row, Schoology, or a student answer.',
+        'font-size:10px;color:#777;border-top:1px solid #ccc;padding-top:6px;margin-top:6px'));
+    host.appendChild(wrap);
+}
+function _adminCheckinDot(index) {
+    var dot = _adminCheckinEl('button', String(index + 1), 'width:22px;height:22px;border-radius:50%;border:1px solid #000;font-size:10px;padding:0;cursor:pointer');
+    dot.type = 'button';
+    dot.id = 'admincheckin-dot-' + index;
+    dot.setAttribute('aria-label', 'Pane ' + _ADMIN_CHECKIN_PANE_TITLES[index]);
+    dot.addEventListener('click', function () { _adminCheckinGo(index); });
+    return dot;
+}
+function _adminCheckinStatusText(st) {
+    if (st.finished) return 'Walkthrough complete';
+    if (st.playing) return 'Pane ' + (st.pane + 1) + ' of 3 · ' + st.remainingSec + 's';
+    if (st.started) return 'Pane ' + (st.pane + 1) + ' of 3 · paused';
+    return 'Pane ' + (st.pane + 1) + ' of 3 · press Play to auto-run';
+}
+// Cheap: touches only the play button, the dots, the title and the clock text.
+function _adminCheckinPaintStatus() {
+    var st = _adminCheckinState;
+    if (!st.open) return;
+    var play = _adminCheckinById('admincheckin-play');
+    if (play) play.textContent = st.playing ? '⏸ Pause' : (st.finished ? '↻ Replay' : '▶ Play');
+    var status = _adminCheckinById('admincheckin-status');
+    if (status) status.textContent = _adminCheckinStatusText(st);
+    var title = _adminCheckinById('admincheckin-title');
+    if (title) title.textContent = _ADMIN_CHECKIN_PANE_TITLES[st.pane];
+    for (var index = 0; index <= _ADMIN_CHECKIN_LAST_PANE; index++) {
+        var dot = _adminCheckinById('admincheckin-dot-' + index);
+        if (!dot) continue;
+        var current = index === st.pane;
+        dot.style.background = current ? '#000' : '#fff';
+        dot.style.color = current ? '#fff' : '#000';
+        if (current) dot.setAttribute('aria-current', 'step');
+        else dot.removeAttribute('aria-current');
+    }
+}
+function _adminCheckinPaintPane() {
+    var st = _adminCheckinState;
+    var body = _adminCheckinById('admincheckin-body');
+    if (!st.open || !body) return;
+    body.textContent = '';
+    if (st.pane === 0) _adminCheckinPaintLesson(body);
+    else if (st.pane === 1) _adminCheckinPaintGrade(body);
+    else _adminCheckinPaintResponses(body);
+}
+function _adminCheckinRepaintPane(index) {
+    if (_adminCheckinState.open && _adminCheckinState.pane === index) _adminCheckinPaintPane();
+}
+
+function _adminCheckinSelect(options, value, onChange) {
+    var select = _adminCheckinEl('select', null, 'font-size:11px;max-width:320px');
+    options.forEach(function (option) {
+        var node = _adminCheckinEl('option', option.label);
+        node.value = option.value;
+        select.appendChild(node);
+    });
+    select.value = value;
+    select.addEventListener('change', function () { onChange(select.value); });
+    return select;
+}
+function _adminCheckinLabeled(text, control) {
+    var label = _adminCheckinEl('label', text + ' ', 'font-size:11px;display:inline-flex;align-items:center;gap:4px');
+    label.appendChild(control);
+    return label;
+}
+
+// Pane 1
+function _adminCheckinSetPeriod(period) {
+    if (!_adminCheckinTeacherOk()) return;
+    var st = _adminCheckinState;
+    var resolved = _adminCheckinResolveLessons({ period: period });
+    st.period = period;
+    st.lessons = resolved.lessons;
+    st.lessonIndex = Math.max(0, resolved.currentIndex);
+    _adminCheckinPaintPane();
+}
+function _adminCheckinSetLesson(index) {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinState.lessonIndex = Number(index) || 0;
+    _adminCheckinPaintPane();
+}
+function _adminCheckinBadge(text) {
+    return _adminCheckinEl('span', text, 'font-size:10px;border:1px solid #000;padding:0 5px;margin-right:4px;background:#f4f4f4');
+}
+function _adminCheckinPaintLesson(body) {
+    var st = _adminCheckinState;
+    var controls = _adminCheckinEl('div', null, 'display:flex;flex-wrap:wrap;gap:10px;align-items:center');
+    controls.appendChild(_adminCheckinLabeled('Period', _adminCheckinSelect(
+        [{ value: 'B', label: 'Period B' }, { value: 'E', label: 'Period E' }], st.period, _adminCheckinSetPeriod)));
+    if (st.lessons.length) {
+        controls.appendChild(_adminCheckinLabeled('Lesson', _adminCheckinSelect(st.lessons.map(function (lesson, index) {
+            return { value: String(index), label: lesson.dateStr + ' · ' + lesson.label };
+        }), String(st.lessonIndex), _adminCheckinSetLesson)));
+    }
+    body.appendChild(controls);
+    var lesson = st.lessons[st.lessonIndex];
+    if (!lesson) {
+        body.appendChild(_adminCheckinEl('p', 'No follow-along worksheet is on the calendar for this period yet.', 'color:#555;font-style:italic'));
+        return;
+    }
+    var heading = _adminCheckinEl('div', null, 'display:flex;flex-wrap:wrap;align-items:center;gap:6px');
+    heading.appendChild(_adminCheckinEl('strong', lesson.label));
+    heading.appendChild(_adminCheckinEl('span', lesson.dateStr, 'color:#555;margin-right:6px'));
+    if (lesson.hasVideo) heading.appendChild(_adminCheckinBadge('Video'));
+    heading.appendChild(_adminCheckinBadge('Worksheet'));
+    if (lesson.hasQuiz) heading.appendChild(_adminCheckinBadge('Quiz'));
+    if (lesson.hasBlooket) heading.appendChild(_adminCheckinBadge('Blooket'));
+    body.appendChild(heading);
+    body.appendChild(_adminCheckinEl('div', 'This is the live follow-along as a student sees it: blanks, then reflections. It opens read-only, so nothing here can be typed, checked or saved.',
+        'font-size:11px;color:#444'));
+    var frame = _adminCheckinEl('iframe', null, 'flex:1;min-height:360px;width:100%;border:1px solid #000;background:#fff');
+    frame.id = 'admincheckin-ws-frame';
+    frame.title = 'Follow-along worksheet, read-only preview';
+    frame.src = lesson.previewUrl;
+    body.appendChild(frame);
+}
+
+// Pane 2
+function _adminCheckinPaintGrade(body) {
+    var chain = _adminCheckinGradeChain();
+    var table = _adminCheckinEl('div', null, 'display:grid;grid-template-columns:1fr auto 1fr auto 1fr;gap:4px 8px;align-items:center');
+    ['Student does', '', 'Recorded as', '', 'Counts toward'].forEach(function (text) {
+        table.appendChild(_adminCheckinEl('div', text, 'font-weight:bold;font-size:11px;color:#555'));
+    });
+    chain.feeders.forEach(function (row) {
+        [row.does, '→', row.recorded, '→', row.counts].forEach(function (text, index) {
+            var arrow = index % 2 === 1;
+            table.appendChild(_adminCheckinEl('div', text, arrow ? 'text-align:center;color:#888' : 'border:1px solid #bbb;background:#fafafa;padding:4px 6px'));
+        });
+    });
+    body.appendChild(table);
+    chain.steps.forEach(function (step) {
+        var card = _adminCheckinEl('div', null, 'border:1px solid #000;padding:6px 8px;background:#fff');
+        card.appendChild(_adminCheckinEl('strong', step.head + ': '));
+        card.appendChild(document.createTextNode(step.body));
+        body.appendChild(card);
+    });
+    body.appendChild(_adminCheckinEl('div', chain.practice, 'font-size:11px;color:#555'));
+}
+
+// Pane 3
+function _adminCheckinSetSection(section) {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinState.section = section;
+    _adminCheckinSavePrefs(_adminCheckinCurrentPrefs());
+    _adminCheckinLoadResponses();
+}
+function _adminCheckinSetResponseLesson(lessonKey) {
+    if (!_adminCheckinTeacherOk()) return;
+    _adminCheckinState.lessonKey = lessonKey;
+    _adminCheckinSavePrefs(_adminCheckinCurrentPrefs());
+    _adminCheckinLoadResponses();
+}
+function _adminCheckinPaintResponseToolbar(body) {
+    var st = _adminCheckinState;
+    var bar = _adminCheckinEl('div', null, 'display:flex;flex-wrap:wrap;gap:10px;align-items:center');
+    var hide = _adminCheckinEl('input');
+    hide.type = 'checkbox';
+    hide.checked = st.hideNames;
+    hide.addEventListener('change', function () { _adminCheckinState.hideNames = hide.checked; _adminCheckinPaintPane(); });
+    bar.appendChild(_adminCheckinLabeled('Hide names', hide));
+    bar.appendChild(_adminCheckinLabeled('Section', _adminCheckinSelect([
+        { value: '', label: 'All sections' }, { value: 'PeriodB', label: 'Period B' }, { value: 'PeriodE', label: 'Period E' }],
+        st.section, _adminCheckinSetSection)));
+    var lessonOptions = [{ value: '', label: 'Most recent' }].concat(st.lessonChoices.map(function (choice) {
+        return { value: choice.lessonKey, label: choice.label };
+    }));
+    bar.appendChild(_adminCheckinLabeled('Lesson', _adminCheckinSelect(lessonOptions, st.lessonKey, _adminCheckinSetResponseLesson)));
+    bar.appendChild(_adminCheckinButton('↻ Reload', _adminCheckinLoadResponses));
+    if (st.pins.length) bar.appendChild(_adminCheckinButton('Clear pins (' + st.pins.length + ')', _adminCheckinClearPins));
+    body.appendChild(bar);
+}
+// "Student 1" style aliases, in the order students first appear, shared by cards and the list.
+function _adminCheckinAliases(responses) {
+    var aliases = {};
+    var count = 0;
+    responses.slice().sort(_adminCheckinNewestFirst).forEach(function (item) {
+        if (!aliases[item.studentId]) { count += 1; aliases[item.studentId] = 'Student ' + count; }
+    });
+    return aliases;
+}
+function _adminCheckinWho(item, aliases) {
+    var st = _adminCheckinState;
+    var name = st.hideNames ? aliases[item.studentId] : (item.realName || item.username || aliases[item.studentId]);
+    return name + ' · ' + _adminCheckinSectionLabel(item.section);
+}
+function _adminCheckinTimeText(value) {
+    var date = new Date(value);
+    if (!value || isNaN(date.getTime())) return '';
+    return date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+function _adminCheckinPinButton(item) {
+    var pinned = _adminCheckinIsPinned(item);
+    var button = _adminCheckinButton(pinned ? '📌 Pinned' : '📌 Pin', function () { _adminCheckinTogglePin(item); });
+    button.setAttribute('aria-pressed', String(pinned));
+    return button;
+}
+function _adminCheckinResponseCard(item, aliases) {
+    var card = _adminCheckinEl('div', null, 'border:1px solid #000;background:#fff;padding:8px 10px');
+    card.setAttribute('data-admincheckin-card', '');
+    var head = _adminCheckinEl('div', null, 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px');
+    head.appendChild(_adminCheckinEl('strong', _adminCheckinWho(item, aliases)));
+    head.appendChild(_adminCheckinEl('span', item.lessonLabel + ' · ' + item.promptLabel, 'color:#444'));
+    var when = _adminCheckinTimeText(item.recordedAt);
+    if (when) head.appendChild(_adminCheckinEl('span', when, 'color:#777;font-size:10px'));
+    head.appendChild(_adminCheckinBadge(item.verdict ? 'Rated ' + item.verdict : 'Awaiting grading'));
+    if (typeof item.lessonGrade === 'number') head.appendChild(_adminCheckinBadge('Lesson grade ' + (Math.round(item.lessonGrade * 10) / 10) + '%'));
+    head.appendChild(_adminCheckinPinButton(item));
+    card.appendChild(head);
+    card.appendChild(_adminCheckinEl('div', item.responseText, 'white-space:pre-wrap;max-height:170px;overflow:auto;border-left:3px solid #999;padding-left:8px;font-size:12px'));
+    return card;
+}
+function _adminCheckinPaintChooser(body, aliases) {
+    var details = _adminCheckinEl('details');
+    details.appendChild(_adminCheckinEl('summary', 'Choose from the ' + _adminCheckinState.responses.length + ' loaded responses to pin', 'cursor:pointer;font-size:11px'));
+    _adminCheckinState.responses.slice().sort(_adminCheckinNewestFirst).forEach(function (item) {
+        var row = _adminCheckinEl('div', null, 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:3px 0;border-top:1px dotted #aaa;font-size:11px');
+        row.appendChild(_adminCheckinEl('span', _adminCheckinWho(item, aliases) + ' · ' + item.lessonLabel + ' · ' + item.promptLabel));
+        row.appendChild(_adminCheckinEl('span', item.responseText.slice(0, 70) + (item.responseText.length > 70 ? '…' : ''), 'color:#666;flex:1;min-width:140px'));
+        row.appendChild(_adminCheckinPinButton(item));
+        details.appendChild(row);
+    });
+    body.appendChild(details);
+}
+function _adminCheckinResponseMessage(st) {
+    if (st.loading) return 'Loading saved responses…';
+    if (st.error === 'signin') return 'Sign in as a teacher to load saved responses.';
+    if (st.error) return 'Saved responses could not be loaded right now. Press Reload to try again.';
+    if (st.pins.length) return 'None of the pinned responses could be loaded. Press Reload, or clear the pins.';
+    return 'No saved written responses match this choice yet. Nothing is shown rather than made up.';
+}
+function _adminCheckinPaintResponses(body) {
+    var st = _adminCheckinState;
+    _adminCheckinPaintResponseToolbar(body);
+    if (st.notice) body.appendChild(_adminCheckinEl('div', st.notice, 'font-size:11px;color:#7a3e00'));
+    var shown = (st.loading || st.error) ? [] : _adminCheckinSelectResponses(st.responses, _adminCheckinCurrentPrefs());
+    if (!shown.length) {
+        body.appendChild(_adminCheckinEl('p', _adminCheckinResponseMessage(st), 'color:#555;font-style:italic'));
+        return;
+    }
+    var aliases = _adminCheckinAliases(st.responses);
+    shown.forEach(function (item) { body.appendChild(_adminCheckinResponseCard(item, aliases)); });
+    _adminCheckinPaintChooser(body, aliases);
+}
+
+try {
+    window.addEventListener('storage', function (event) {
+        if (event && (event.key === 'apstats_roster.v1' || event.key === 'apstats_user_role' || event.key === null)) _renderAdminCheckinUI();
+    });
+    // The generic overlay backdrop handler would hide the window without stopping the clock.
+    var _adminCheckinOverlay = document.getElementById('app-admincheckin-overlay');
+    if (_adminCheckinOverlay) {
+        _adminCheckinOverlay.addEventListener('click', function (event) {
+            if (event.target !== _adminCheckinOverlay) return;
+            event.stopImmediatePropagation();
+            closeAdminCheckin();
+        });
+    }
 } catch (_) {}
