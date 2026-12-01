@@ -95,22 +95,23 @@ describe('B Work Day generator',()=>{
  });
  it('emits corrected unit ends, review ends and additive JSON workDays with no lesson entry',()=>{
   // E 03-15: the 3-video pair cap un-pairs 2.4+2.5 (2026-11-06). B 12-01: the three Unit 2 poster days move B's U2 PC (2026-11-06).
-  // E 12-07 / 01-29 / 03-05 / 03-22: E's three Unit 2 poster days (Mon 11/16, Wed 11/18, Fri 11/20) after the Fri 11/13 E free day (teacher 2026-11-14).
+  // E 12-09 / 02-01 / 03-08 / 03-24: E's three Unit 2 poster days (Mon 11/16, Wed 11/18, Fri 11/20) after the Fri 11/13 E free day (teacher 2026-11-14),
+  // then the Wed 11/25 E break day (half day assembly & pep rally) shifts every E item after it one meeting later.
   // B 12-03: B's fourth Unit 2 poster day (Mon 11/16, teacher 2026-11-13); the Jan 8 Work Day absorbs it, so B's U3 PC holds.
   // B 12-04 + 01-21: B's fifth poster day (Tue 11/17, teacher 2026-11-17) moves B's U2 PC and its U3 PC one meeting later;
   // the Jan 22 Work Day (after the U3 PC) absorbs it.
-  const ends={B:['2026-10-15','2026-12-04','2027-01-21','2027-02-22','2027-03-09'],E:['2026-10-19','2026-12-07','2027-01-29','2027-03-05','2027-03-22']};
+  const ends={B:['2026-10-15','2026-12-04','2027-01-21','2027-02-22','2027-03-09'],E:['2026-10-19','2026-12-09','2027-02-01','2027-03-08','2027-03-24']};
   for(const path of ['data/lesson-schedule.json','roster-server/data/lesson-schedule.json']){
    const json=JSON.parse(readFileSync(path,'utf8'));
    expect(json.schemaVersion).toBe(2);expect(json.calendar.workDays).toEqual({B:fixture.map(r=>r[0]),E:[]});
-   expect(json.calendar.breakDays).toEqual({B:['2026-09-18'],E:['2026-10-21','2026-11-13']});expect(json.lessons['B-Break']).toBeUndefined();
+   expect(json.calendar.breakDays).toEqual({B:['2026-09-18'],E:['2026-10-21','2026-11-13','2026-11-25']});expect(json.lessons['B-Break']).toBeUndefined();
    expect(json.progressChecks[1].mcqPartA).toEqual({B:'2026-09-21',E:'2026-09-21'});
    expect(json.lessons['B-Work']).toBeUndefined();expect(json.dayGroups.B).toEqual([]);
    expect(json.dayGroups.E).toEqual(S.filter(r=>r[4]?.group).map(r=>r[4].group.map(m=>m.t)));
    for(const [p,col] of [['B',3],['E',4]]){
     expect(S.filter(r=>r[col]?.kind==='pc'&&r[col].admin===2).map(iso)).toEqual(ends[p]);
     expect(Object.values(json.progressChecks).map(pc=>pc.adminDay2[p])).toEqual(ends[p]);
-    expect(S.filter(r=>r[col]?.t==='review').map(iso).at(-1)).toBe(p==='B'?'2027-03-16':'2027-03-31');
+    expect(S.filter(r=>r[col]?.t==='review').map(iso).at(-1)).toBe(p==='B'?'2027-03-16':'2027-04-02');
    }
   }
  });

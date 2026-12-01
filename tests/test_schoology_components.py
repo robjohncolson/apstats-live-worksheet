@@ -241,7 +241,7 @@ class TestLiveScheduleUnit2Poster(unittest.TestCase):
         self.assertEqual((b["PC:U2"]["due_date"], b["PC:U2"]["filing_date"]), ("2026-12-03", "2026-12-04"))
         self.assertEqual((b["PC:U1"]["due_date"], b["PC:U1"]["filing_date"]), ("2026-10-13", "2026-10-15"))
         self.assertEqual(b["POSTER:U2"]["filing_date"], "2026-11-10")
-        self.assertEqual(self._by_key("E")["PC:U2"]["filing_date"], "2026-12-07")
+        self.assertEqual(self._by_key("E")["PC:U2"]["filing_date"], "2026-12-09")
 
     def test_b_2_3_columns_straddle_the_line_and_file_in_mp1(self):
         # B 4.1 (10/23, zero 11/05) and 4.2 (10/26, zero 11/08) share the 4.1-2 worksheet:
